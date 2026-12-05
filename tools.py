@@ -1,18 +1,23 @@
 """Tool schema + handler for the customer_profile plugin.
 
 ONE tool (`customer_profile`), many actions — the model picks the action.
-A customer's profile is keyed by sub_id (the immutable platform id) and
-LABELED by their name once known, so you can find it by name.
 
-Fewer tools means a smaller schema carried every turn and less chance of
-picking the wrong one. The database behind it is one file, one table per
-concern.
+STORAGE: physically separate per customer. Each customer's data lives in its
+own SQLite file under the plugin data dir:
+
+    plugin-data/customer_profile/customers/<safe_sub_id>.db
+
+A per-customer action opens ONLY that customer's file. A few actions are
+inherently cross-customer (find by name, due_promises, session-wide replay);
+those scan the customer files.
 """
 
 from __future__ import annotations
 
 import json
-from typing import Any, Dict
+import re
+from pathlib import Path
+from typing import Any, Dict, List
 
 from .store import FanStore, compute_tier
 
@@ -21,11 +26,11 @@ SCHEMA: Dict[str, Any] = {
     "description": (
         "Exact per-customer memory for a fan/subscription bot. Use this instead "
         "of trying to remember: money, assets, promises and facts must never be "
-        "guessed. Each customer profile is keyed by sub_id and LABELED by their "
-        "name once you learn it. "
+        "guessed. Each customer profile is stored in its OWN file, keyed by "
+        "sub_id and LABELED by their name once you learn it. "
         "action='profile' returns a DIGEST of everything known about a customer "
-        "(name, spend, tier, facts, preferences, mood, open offers, promises, "
-        "recent purchases) — call it before replying. "
+        "(name, spend, tier, facts, preferences, open offers, promises, recent "
+        "purchases) — call it before replying. "
         "action='find' looks a customer up BY NAME (display name, nickname, or a "
         "name fact) and returns their sub_id — use it when you know the name but "
         "not the id. "
@@ -46,7 +51,8 @@ SCHEMA: Dict[str, Any] = {
         "it. "
         "action='session_events' replays everything offered and bought in one "
         "session (auto-research). "
-        "action='due_promises' lists promises whose due time has passed."
+        "action='due_promises' lists promises whose due time has passed, across "
+        "ALL customers."
     ),
     "parameters": {
         "type": "object",
@@ -99,18 +105,43 @@ SCHEMA: Dict[str, Any] = {
 _NO_SUB_REQUIRED = {"find", "session_events", "due_promises"}
 
 
-def _store() -> FanStore:
-    """Resolve a profile-scoped DB file via Hermes' plugin storage and open it."""
+# ---- per-customer file resolution -----------------------------------------
+
+_SAFE = re.compile(r"[^A-Za-z0-9_.-]")
+
+
+def _base_dir() -> Path:
+    """Plugin data dir (resolved via Hermes' profile-scoped storage)."""
     from plugins.plugin_storage import plugin_db  # Hermes-provided, profile-scoped
 
-    conn = plugin_db("customer_profile")  # WAL-mode sqlite3.Connection
-    path = next(
+    conn = plugin_db("customer_profile")
+    main = next(
         (row[2] for row in conn.execute("PRAGMA database_list").fetchall() if row[1] == "main"),
         None,
     )
-    if not path:
+    if not main:
         raise RuntimeError("could not resolve plugin db path")
-    return FanStore(path)
+    return Path(main).parent
+
+
+def _customers_dir() -> Path:
+    d = _base_dir() / "customers"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _safe(sub_id: str) -> str:
+    return _SAFE.sub("_", sub_id.strip())
+
+
+def _store_for(sub_id: str) -> FanStore:
+    """Open ONLY this customer's own file."""
+    return FanStore(_customers_dir() / f"{_safe(sub_id)}.db")
+
+
+def _all_stores() -> List[FanStore]:
+    """Open every customer's file (for cross-customer actions)."""
+    return [FanStore(p) for p in sorted(_customers_dir().glob("*.db"))]
 
 
 def _ok(**kw) -> str:
@@ -130,21 +161,46 @@ def customer_profile(args: dict, **kwargs) -> str:
         if not sub_id and action not in _NO_SUB_REQUIRED:
             return _err("sub_id is required")
 
-        store = _store()
         # Session id: explicit arg wins, else the live conversation id.
         session_id = (args.get("session_id")
                       or kwargs.get("conversation_id")
                       or kwargs.get("session_id"))
 
-        if action == "profile":
-            return _ok(profile=store.profile(sub_id))
-
+        # ---- cross-customer actions (scan every customer file) ----
         if action == "find":
             name = args.get("name") or args.get("display_name")
-            matches = store.find_subscriber(name)
+            matches: List[Dict[str, Any]] = []
+            for st in _all_stores():
+                matches.extend(st.find_subscriber(name))
             return _ok(matches=matches,
                        note=(f"{len(matches)} match(es) for {name!r}"
                              if matches else f"no customer found for {name!r}"))
+
+        if action == "due_promises":
+            due: List[Dict[str, Any]] = []
+            for st in _all_stores():
+                due.extend(st.due_promises(args.get("due_at")))
+            due.sort(key=lambda p: p.get("due_at") or "")
+            return _ok(due=due)
+
+        if action == "session_events":
+            sid = args.get("session_id") or session_id
+            if not sid:
+                return _err("session_id is required (or pass it explicitly)")
+            if sub_id:  # narrowed to one customer → one file
+                return _ok(events=_store_for(sub_id).session_events(sid, sub_id))
+            merged = {"session_id": sid, "sub_id": None, "offers": [], "purchases": []}
+            for st in _all_stores():
+                ev = st.session_events(sid)
+                merged["offers"].extend(ev["offers"])
+                merged["purchases"].extend(ev["purchases"])
+            return _ok(events=merged)
+
+        # ---- per-customer actions (this customer's file only) ----
+        store = _store_for(sub_id)
+
+        if action == "profile":
+            return _ok(profile=store.profile(sub_id))
 
         if action == "set":
             return _ok(subscriber=store.upsert_subscriber(
@@ -190,15 +246,6 @@ def customer_profile(args: dict, **kwargs) -> str:
         if action == "resolve_promise":
             ok = store.resolve_promise(int(args["promise_id"]))
             return _ok(resolved=ok) if ok else _err("promise_id not found")
-
-        if action == "session_events":
-            sid = args.get("session_id") or session_id
-            if not sid:
-                return _err("session_id is required (or pass it explicitly)")
-            return _ok(events=store.session_events(sid, args.get("sub_id") or None))
-
-        if action == "due_promises":
-            return _ok(due=store.due_promises(args.get("due_at")))
 
         return _err(f"unknown action: {action}")
 

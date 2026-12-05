@@ -108,7 +108,17 @@ Thresholds live in `store.py` (`_TIER_WHALE`, `_TIER_CUSTOMER`) — code, not da
 
 ## Data model
 
-One SQLite file per profile at `~/.hermes/plugin-data/customer_profile/data.db`:
+**One SQLite file per customer** at
+`~/.hermes/plugin-data/customer_profile/customers/<sub_id>.db`:
+
+```
+customers/
+    tg_42.db      ← all of customer tg_42's data, nothing else
+    tg_77.db
+    tg_99.db
+```
+
+Each file has the same tables:
 
 | Table | Holds |
 |---|---|
@@ -120,10 +130,28 @@ One SQLite file per profile at `~/.hermes/plugin-data/customer_profile/data.db`:
 | `media_sent` | already-sent ledger (PK `sub_id+media_id`) |
 | `promise` | promises made — text, due_at, resolved |
 
+### Per-customer vs cross-customer
+
+Most actions open **only that customer's file** — fast and fully isolated:
+
+`profile`, `set`, `set_fact`, `set_preference`, `log_offer`, `offer_status`,
+`log_purchase`, `reserve_media`, `add_promise`, `resolve_promise`.
+
+Three actions are inherently **cross-customer** and scan every customer file:
+
+| Action | Why it must scan |
+|---|---|
+| `find` | you have a name, not an id — it checks each file |
+| `due_promises` | the reminder job wants **everyone's** overdue promises |
+| `session_events` (no sub_id) | replay a whole session across customers |
+
+To delete/export/archive one customer, you just work with their single file.
+
 ## Design rules
 
-- **One plugin, one tool, one file.** Same concern, same key (`sub_id`) → one
-  place. Splitting would create cross-file sync problems SQLite can't make atomic.
+- **One plugin, one tool, one file per customer.** Every action shares the same
+  key (`sub_id`) and the same schema; each customer gets their own file so data
+  is physically isolated and one customer's file can be exported or deleted whole.
 - **sub_id is the key; the name is only a label.** Names aren't unique and can
   change — keying on them would break lookups and merge profiles.
 - **One file owns the truth.** Anything derived (the tier) is computed on read.
