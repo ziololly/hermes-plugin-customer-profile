@@ -185,6 +185,11 @@ class FanStore:
     def upsert_subscriber(self, sub_id: str, **fields) -> Dict[str, Any]:
         allowed = {"display_name", "telegram_username", "nickname", "tz", "notes"}
         cols = {k: v for k, v in fields.items() if k in allowed and v is not None}
+        # normalise a @handle: drop any leading @
+        if "telegram_username" in cols and isinstance(cols["telegram_username"], str):
+            cols["telegram_username"] = cols["telegram_username"].strip().lstrip("@") or None
+            if cols["telegram_username"] is None:
+                del cols["telegram_username"]
         with self._lock, self._conn() as c:
             c.execute("INSERT OR IGNORE INTO subscriber(sub_id) VALUES (?)", (sub_id,))
             if cols:
@@ -224,22 +229,36 @@ class FanStore:
         return [dict(r) for r in rows]
 
     def set_fact(self, sub_id: str, key: str, value: Any, mode: str = "latest") -> Dict[str, Any]:
-        """mode='latest' overwrites (timezone, name); mode='append' keeps history
-        (likes, hobbies, milestones) — both are always written to *_history."""
+        """mode='latest' overwrites (timezone, name); mode='append' builds a
+        growing list (likes, hobbies, milestones) — deduped. Every write is also
+        logged to fact_history."""
         if mode not in {"latest", "append"}:
             raise ValueError(f"bad fact mode: {mode}")
-        if not isinstance(value, str):
-            value = json.dumps(value, ensure_ascii=False)
+        raw = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
         with self._lock, self._conn() as c:
+            if mode == "append":
+                row = c.execute("SELECT value FROM fact WHERE sub_id=? AND key=?",
+                                (sub_id, key)).fetchone()
+                try:
+                    current = json.loads(row["value"]) if row else []
+                except (TypeError, ValueError):
+                    current = []
+                if not isinstance(current, list):
+                    current = [current]
+                if raw not in current:
+                    current.append(raw)
+                stored = json.dumps(current, ensure_ascii=False)
+            else:
+                stored = raw
             c.execute(
                 "INSERT INTO fact(sub_id,key,value,mode,updated_at) VALUES (?,?,?,?,datetime('now')) "
                 "ON CONFLICT(sub_id,key) DO UPDATE SET value=excluded.value, "
                 "mode=excluded.mode, updated_at=excluded.updated_at",
-                (sub_id, key, value, mode),
+                (sub_id, key, stored, mode),
             )
             c.execute(
                 "INSERT INTO fact_history(sub_id,key,value) VALUES (?,?,?)",
-                (sub_id, key, value),
+                (sub_id, key, raw),
             )
             # Keep the human label in sync when any name part is stored.
             if key in ("name", "full_name", "first_name", "last_name"):
@@ -254,7 +273,7 @@ class FanStore:
                 if label:
                     c.execute("UPDATE subscriber SET display_name=?, updated_at=datetime('now') "
                               "WHERE sub_id=?", (label, sub_id))
-        return {"sub_id": sub_id, "key": key, "value": value, "mode": mode}
+        return {"sub_id": sub_id, "key": key, "value": stored, "mode": mode}
 
     def facts(self, sub_id: str) -> Dict[str, Any]:
         with self._conn() as c:
@@ -262,6 +281,12 @@ class FanStore:
                 "SELECT key, value FROM fact WHERE sub_id=?", (sub_id,))}
             hist = [dict(r) for r in c.execute(
                 "SELECT key, value, at FROM fact_history WHERE sub_id=? ORDER BY at", (sub_id,))]
+        # decode list values so callers see the real list, not a JSON string
+        for k, v in list(latest.items()):
+            try:
+                latest[k] = json.loads(v)
+            except (TypeError, ValueError):
+                pass
         return {"latest": latest, "history": hist}
 
     def set_preference(self, sub_id: str, key: str, value: Any,
