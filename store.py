@@ -120,6 +120,21 @@ CREATE TABLE IF NOT EXISTS mood_log (
 );
 CREATE INDEX IF NOT EXISTS idx_mood_time ON mood_log(sub_id, at);
 CREATE INDEX IF NOT EXISTS idx_mood_session ON mood_log(sub_id, session_id);
+
+-- Derived cache. Holds computed summaries (spending tier, 24h mood averages)
+-- so reads are instant. NOT the source of truth: every value here is
+-- rebuildable from purchase / mood_log via rebuild_derived(). If this table is
+-- deleted or stale, call rebuild_derived() and it regenerates.
+CREATE TABLE IF NOT EXISTS derived (
+    sub_id           TEXT PRIMARY KEY,
+    tier             TEXT,
+    lifetime_spend   REAL,
+    mood_happiness   REAL,
+    mood_engagement  REAL,
+    mood_flirtiness  REAL,
+    mood_readings    INTEGER,
+    computed_at      TEXT
+);
 """
 
 
@@ -448,6 +463,35 @@ class FanStore:
                              (sub_id, limit)).fetchall()
         return [dict(r) for r in rows]
 
+    # ---- derived cache ----------------------------------------------------
+    def rebuild_derived(self, sub_id: str, hours: int = 24) -> Dict[str, Any]:
+        """Recompute the derived cache for this customer from the raw rows and
+        store it. Safe to call anytime — the result is always reproducible from
+        purchase / mood_log."""
+        spend = self.lifetime_spend(sub_id)
+        tier = compute_tier(spend)
+        mood = self.mood_average(sub_id, hours=hours)
+        with self._lock, self._conn() as c:
+            c.execute(
+                "INSERT INTO derived(sub_id,tier,lifetime_spend,mood_happiness,"
+                "mood_engagement,mood_flirtiness,mood_readings,computed_at) "
+                "VALUES (?,?,?,?,?,?,?,datetime('now')) "
+                "ON CONFLICT(sub_id) DO UPDATE SET "
+                "tier=excluded.tier, lifetime_spend=excluded.lifetime_spend, "
+                "mood_happiness=excluded.mood_happiness, mood_engagement=excluded.mood_engagement, "
+                "mood_flirtiness=excluded.mood_flirtiness, mood_readings=excluded.mood_readings, "
+                "computed_at=excluded.computed_at",
+                (sub_id, tier, spend, mood["happiness"], mood["engagement"],
+                 mood["flirtiness"], mood["readings"]),
+            )
+        return self.get_derived(sub_id)
+
+    def get_derived(self, sub_id: str) -> Dict[str, Any]:
+        """Read the cached derived values. Returns None fields if never built."""
+        with self._conn() as c:
+            row = c.execute("SELECT * FROM derived WHERE sub_id=?", (sub_id,)).fetchone()
+        return dict(row) if row else {"sub_id": sub_id}
+
     # ---- digest -----------------------------------------------------------
     def profile(self, sub_id: str) -> Dict[str, Any]:
         """Everything the agent needs before replying — a DIGEST, not a dump."""
@@ -469,6 +513,7 @@ class FanStore:
             "facts": facts,
             "preferences": self.preferences(sub_id)["latest"],
             "mood_24h": self.mood_average(sub_id, hours=24),
+            "derived": self.get_derived(sub_id),
             "open_offers": offers_open,
             "recent_purchases": self.purchases(sub_id, limit=5),
         }

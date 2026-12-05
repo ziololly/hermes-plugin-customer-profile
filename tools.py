@@ -65,7 +65,10 @@ SCHEMA: Dict[str, Any] = {
         "(use it to sense how the customer feels right now). "
         "action='session_mood' returns the average over one session. "
         "action='session_events' replays everything offered and bought in one "
-        "session (auto-research)."
+        "session (auto-research). "
+        "action='rebuild_derived' recomputes the cached spending tier + 24h mood "
+        "averages for a customer (or all customers if no sub_id) and stores them "
+        "in the derived table — run this on a schedule to keep the cache fresh."
     ),
     "parameters": {
         "type": "object",
@@ -76,7 +79,7 @@ SCHEMA: Dict[str, Any] = {
                     "profile", "find", "set", "set_fact", "set_preference",
                     "log_offer", "offer_status", "log_purchase", "reserve_media",
                     "log_mood", "mood_average", "session_mood",
-                    "session_events",
+                    "session_events", "rebuild_derived",
                 ],
                 "description": "Which operation to perform.",
             },
@@ -118,7 +121,7 @@ SCHEMA: Dict[str, Any] = {
 }
 
 # These actions don't need a sub_id; every other action requires one.
-_NO_SUB_REQUIRED = {"find", "session_events"}
+_NO_SUB_REQUIRED = {"find", "session_events", "rebuild_derived"}
 
 
 # ---- per-customer file resolution -----------------------------------------
@@ -204,6 +207,17 @@ def customer_profile(args: dict, **kwargs) -> str:
                 merged["offers"].extend(ev["offers"])
                 merged["purchases"].extend(ev["purchases"])
             return _ok(events=merged)
+
+        if action == "rebuild_derived":
+            hours = int(args.get("hours") or 24)
+            if sub_id:  # one customer
+                return _ok(derived=_store_for(sub_id).rebuild_derived(sub_id, hours=hours))
+            rebuilt = []  # all customers
+            for st in _all_stores():
+                # derive sub_id from the filename (customers/<sub_id>.db)
+                sid = Path(st.path).stem
+                rebuilt.append(st.rebuild_derived(sid, hours=hours))
+            return _ok(rebuilt=len(rebuilt), derived=rebuilt)
 
         # ---- per-customer actions (this customer's file only) ----
         store = _store_for(sub_id)

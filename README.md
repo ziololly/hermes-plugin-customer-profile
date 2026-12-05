@@ -127,6 +127,7 @@ want to score or read by hand.
 | Action | Purpose |
 |---|---|
 | `session_events` | Replay everything offered and bought in one session (auto-research). |
+| `rebuild_derived` | Recompute + cache the spending tier & 24h mood averages (one customer, or all). |
 
 ## Names: key vs. label
 
@@ -153,9 +154,9 @@ find(name="banana")  → [{sub_id: "tg_555", display_name: "Banana Split"}]
 **Note:** `log_purchase` does **not** auto-close the matching offer. If a
 purchase closes an offer, also call `offer_status` with `accepted`.
 
-## Spending tier — computed, never stored
+## Spending tier — computed, cached in `derived`
 
-Derived from lifetime spend on every `profile` read, so it can never drift:
+The tier is derived from lifetime spend:
 
 ```
 freeloader   $0
@@ -165,6 +166,19 @@ whale        >= $500
 ```
 
 Thresholds live in `store.py` (`_TIER_WHALE`, `_TIER_CUSTOMER`) — code, not data.
+
+**Cached, not lost:** a `derived` table caches the tier and the 24h mood averages
+so reads are instant. It is **not** the source of truth — every value is
+rebuildable from `purchase` / `mood_log`:
+
+```
+rebuild_derived(sub_id)      → recompute + store one customer
+rebuild_derived()            → recompute + store ALL customers
+```
+
+Run it on a schedule (cron) to keep the cache fresh. If the table is deleted or
+stale, `rebuild_derived` regenerates it. `profile` returns the cache under
+`derived`.
 
 ## Data model
 
@@ -189,6 +203,7 @@ Each file has the same tables:
 | `purchase` | every payment — item, kind, amount, session_id |
 | `media_sent` | already-sent ledger (PK `sub_id+media_id`) |
 | `mood_log` | customer mood readings — happiness/engagement/flirtiness (1–10) + session_id + at |
+| `derived` | cached tier + 24h mood averages (rebuildable — not source of truth) |
 
 ### Per-customer vs cross-customer
 
