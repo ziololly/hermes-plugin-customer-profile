@@ -2,7 +2,7 @@
 
 One file, one table per concern. Nothing here is inferred by an LLM: every row
 is written by an explicit tool call from a real event (a payment, a send, a
-promise made). The spending tier is COMPUTED from the purchase log on read,
+mood reading). The spending tier is COMPUTED from the purchase log on read,
 never stored as a hand-set fact — so it can never drift from reality.
 """
 
@@ -106,20 +106,6 @@ CREATE TABLE IF NOT EXISTS media_sent (
     PRIMARY KEY (sub_id, media_id)
 );
 CREATE INDEX IF NOT EXISTS idx_media_sent_session ON media_sent(session_id);
-
--- Promises the agent made. Stores the hook; `due_at` lets a scheduled job
--- remind; `resolved` closes it.
-CREATE TABLE IF NOT EXISTS promise (
-    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    sub_id      TEXT NOT NULL,
-    text        TEXT NOT NULL,
-    due_at      TEXT,
-    resolved    INTEGER NOT NULL DEFAULT 0,
-    created_at  TEXT DEFAULT (datetime('now')),
-    resolved_at TEXT
-);
-CREATE INDEX IF NOT EXISTS idx_promise_open ON promise(sub_id, resolved);
-CREATE INDEX IF NOT EXISTS idx_promise_due ON promise(resolved, due_at);
 
 -- Mood readings. One row per observation of the CUSTOMER's mood (never the
 -- agent's). Three 1..10 scores; summaries are computed on read, never stored.
@@ -394,37 +380,6 @@ class FanStore:
                              (sub_id, limit)).fetchall()
         return [dict(r) for r in rows]
 
-    # ---- promises ---------------------------------------------------------
-    def add_promise(self, sub_id: str, text: str, due_at: Optional[str] = None) -> Dict[str, Any]:
-        with self._lock, self._conn() as c:
-            cur = c.execute("INSERT INTO promise(sub_id,text,due_at) VALUES (?,?,?)",
-                            (sub_id, text, due_at))
-        return {"id": cur.lastrowid, "sub_id": sub_id, "text": text,
-                "due_at": due_at, "resolved": False}
-
-    def resolve_promise(self, promise_id: int) -> bool:
-        with self._lock, self._conn() as c:
-            cur = c.execute("UPDATE promise SET resolved=1, resolved_at=datetime('now') WHERE id=?",
-                            (promise_id,))
-        return cur.rowcount > 0
-
-    def open_promises(self, sub_id: str) -> List[Dict[str, Any]]:
-        with self._conn() as c:
-            rows = c.execute("SELECT * FROM promise WHERE sub_id=? AND resolved=0 "
-                             "ORDER BY created_at DESC", (sub_id,)).fetchall()
-        return [dict(r) for r in rows]
-
-    def due_promises(self, before: Optional[str] = None) -> List[Dict[str, Any]]:
-        """Open promises whose due_at has passed — used by the reminder job."""
-        sql = "SELECT * FROM promise WHERE resolved=0 AND due_at IS NOT NULL"
-        params: tuple = ()
-        if before:
-            sql += " AND due_at <= ?"
-            params = (before,)
-        sql += " ORDER BY due_at"
-        with self._conn() as c:
-            return [dict(r) for r in c.execute(sql, params).fetchall()]
-
     # ---- mood -------------------------------------------------------------
     def log_mood(self, sub_id: str, happiness: Optional[int] = None,
                  engagement: Optional[int] = None, flirtiness: Optional[int] = None,
@@ -515,6 +470,5 @@ class FanStore:
             "preferences": self.preferences(sub_id)["latest"],
             "mood_24h": self.mood_average(sub_id, hours=24),
             "open_offers": offers_open,
-            "open_promises": self.open_promises(sub_id),
             "recent_purchases": self.purchases(sub_id, limit=5),
         }

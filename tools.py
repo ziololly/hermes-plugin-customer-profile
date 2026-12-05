@@ -8,7 +8,7 @@ own SQLite file under the plugin data dir:
     plugin-data/customer_profile/customers/<safe_sub_id>.db
 
 A per-customer action opens ONLY that customer's file. A few actions are
-inherently cross-customer (find by name, due_promises, session-wide replay);
+inherently cross-customer (find by name, session-wide replay);
 those scan the customer files.
 """
 
@@ -25,11 +25,11 @@ SCHEMA: Dict[str, Any] = {
     "name": "customer_profile",
     "description": (
         "Exact per-customer memory for a fan/subscription bot. Use this instead "
-        "of trying to remember: money, assets, promises and facts must never be "
+        "of trying to remember: money, assets and facts must never be "
         "guessed. Each customer profile is stored in its OWN file, keyed by "
         "sub_id and LABELED by their name once you learn it. "
         "action='profile' returns a DIGEST of everything known about a customer "
-        "(name, spend, tier, facts, preferences, open offers, promises, recent "
+        "(name, spend, tier, facts, preferences, open offers, recent "
         "purchases) — call it before replying. "
         "action='find' looks a customer up BY NAME or @username (display name, "
         "telegram_username, nickname, or a name fact) and returns their sub_id — "
@@ -64,12 +64,8 @@ SCHEMA: Dict[str, Any] = {
         "action='mood_average' returns the plain 24h average + the latest reading "
         "(use it to sense how the customer feels right now). "
         "action='session_mood' returns the average over one session. "
-        "action='add_promise' records a promise you made; 'resolve_promise' closes "
-        "it. "
         "action='session_events' replays everything offered and bought in one "
-        "session (auto-research). "
-        "action='due_promises' lists promises whose due time has passed, across "
-        "ALL customers."
+        "session (auto-research)."
     ),
     "parameters": {
         "type": "object",
@@ -80,12 +76,11 @@ SCHEMA: Dict[str, Any] = {
                     "profile", "find", "set", "set_fact", "set_preference",
                     "log_offer", "offer_status", "log_purchase", "reserve_media",
                     "log_mood", "mood_average", "session_mood",
-                    "add_promise", "resolve_promise",
-                    "session_events", "due_promises",
+                    "session_events",
                 ],
                 "description": "Which operation to perform.",
             },
-            "sub_id": {"type": "string", "description": "Customer id (platform user id). Required for everything except 'find', 'session_events' and 'due_promises'."},
+            "sub_id": {"type": "string", "description": "Customer id (platform user id). Required for everything except 'find' and 'session_events'."},
             "name": {"type": "string", "description": "Customer name to look up (for action='find')."},
             "display_name": {"type": "string", "description": "The customer's name/label (for action='set')."},
             "telegram_username": {"type": "string", "description": "The customer's Telegram @handle without the @ (for action='set')."},
@@ -112,9 +107,6 @@ SCHEMA: Dict[str, Any] = {
             "engagement": {"type": "integer", "description": "Customer's engagement, 1-10 (for action='log_mood')."},
             "flirtiness": {"type": "integer", "description": "Customer's flirtiness, 1-10 (for action='log_mood')."},
             "hours": {"type": "integer", "description": "Window for mood_average in hours (default 24)."},
-            "text": {"type": "string", "description": "The promise you made."},
-            "due_at": {"type": "string", "description": "ISO timestamp or free text."},
-            "promise_id": {"type": "integer"},
             "session_id": {
                 "type": "string",
                 "description": "Chat session id. Usually omitted — the plugin fills "
@@ -126,7 +118,7 @@ SCHEMA: Dict[str, Any] = {
 }
 
 # These actions don't need a sub_id; every other action requires one.
-_NO_SUB_REQUIRED = {"find", "session_events", "due_promises"}
+_NO_SUB_REQUIRED = {"find", "session_events"}
 
 
 # ---- per-customer file resolution -----------------------------------------
@@ -199,13 +191,6 @@ def customer_profile(args: dict, **kwargs) -> str:
             return _ok(matches=matches,
                        note=(f"{len(matches)} match(es) for {name!r}"
                              if matches else f"no customer found for {name!r}"))
-
-        if action == "due_promises":
-            due: List[Dict[str, Any]] = []
-            for st in _all_stores():
-                due.extend(st.due_promises(args.get("due_at")))
-            due.sort(key=lambda p: p.get("due_at") or "")
-            return _ok(due=due)
 
         if action == "session_events":
             sid = args.get("session_id") or session_id
@@ -286,13 +271,6 @@ def customer_profile(args: dict, **kwargs) -> str:
             if not sid:
                 return _err("session_id is required (or pass it explicitly)")
             return _ok(mood=store.session_mood(sub_id, sid))
-
-        if action == "add_promise":
-            return _ok(promise=store.add_promise(sub_id, args["text"], args.get("due_at")))
-
-        if action == "resolve_promise":
-            ok = store.resolve_promise(int(args["promise_id"]))
-            return _ok(resolved=ok) if ok else _err("promise_id not found")
 
         return _err(f"unknown action: {action}")
 

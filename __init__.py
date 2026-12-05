@@ -8,7 +8,7 @@ Also registers an automatic mood scorer: a `pre_llm_call` hook that scores the
 CUSTOMER's mood on each inbound message with a small, dedicated model, and
 stores one reading. Fuzzy user-modelling is Honcho's job; this plugin holds the
 facts that must never be wrong: purchases, declines, media-sent dedupe, facts,
-preferences, promises, mood readings, and the computed spending tier.
+preferences, mood readings, and the computed spending tier.
 """
 
 from __future__ import annotations

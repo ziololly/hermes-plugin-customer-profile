@@ -2,7 +2,7 @@
 
 A Hermes Agent plugin giving a fan/subscription bot a **per-customer memory of
 the facts that must never be wrong**: purchases and declines, media-sent dedupe,
-personal facts, preferences, promises, and the spending tier.
+personal facts, preferences, and the spending tier.
 
 Each customer profile is **keyed by `sub_id`** (the immutable platform id) and
 **labeled by the customer's name** once you learn it — so you can look a profile
@@ -34,7 +34,7 @@ One tool, many actions — the model picks the action.
 |---|---|---|
 | `find` | Look a customer up **by name or @username** (display name, telegram_username, nickname, or a name fact). Returns their `sub_id`. | When you know the name but not the id. |
 | `set` | Update display name / Telegram username / nickname / timezone / notes. | **On first contact** — store the customer's Telegram display name + @handle. |
-| `profile` | **Digest** of everything known — name, username, spend, computed tier, facts, preferences, mood, open offers, promises, recent purchases. | Before replying. |
+| `profile` | **Digest** of everything known — name, username, spend, computed tier, facts, preferences, mood, open offers, recent purchases. | Before replying. |
 
 ### Identity from Telegram
 
@@ -69,9 +69,6 @@ searchable via `find`.
 |---|---|---|
 | `set_fact` | Record a personal fact. `mode='latest'` overwrites (name, city); `mode='append'` keeps history (likes, hobbies). Storing a `first_name`/`last_name`/`name` also sets the profile's display name. | Subscriber shares something about themselves. |
 | `set_preference` | Record a content/roleplay preference (themes, outfits, dynamics, pacing). | You learn what they like. |
-| `add_promise` | Store a promise you made, optional `due_at`. | The moment you commit. |
-| `resolve_promise` | Close a promise. | When you deliver. |
-| `due_promises` | List open promises whose due time has passed. | The reminder job / before replying. |
 | `log_mood` | Record the **customer's** mood as three 1–10 scores (happiness, engagement, flirtiness). | Only when there's real emotional evidence — skip neutral/unclear messages. |
 | `mood_average` | Plain 24h average of each score + the latest reading. | To sense how the customer feels now. |
 | `session_mood` | Plain average over one session. | Session debrief. |
@@ -151,14 +148,7 @@ find(name="banana")  → [{sub_id: "tg_555", display_name: "Banana Split"}]
 
 ## Triggers — what fires what
 
-`customer_profile` is a **tool**: the agent calls it. The one exception is the
-**promise reminder**, which needs a scheduler:
-
-```
-# remind on open promises whose due_at passed (cron / scheduled job)
-hermes cron add --schedule "0 * * * *" \
-  --prompt "Call customer_profile action=due_promises and message the customers whose promises are due."
-```
+`customer_profile` is a **tool**: the agent calls it.
 
 **Note:** `log_purchase` does **not** auto-close the matching offer. If a
 purchase closes an offer, also call `offer_status` with `accepted`.
@@ -198,7 +188,6 @@ Each file has the same tables:
 | `offer` | offers sent — item, kind, price, status, session_id |
 | `purchase` | every payment — item, kind, amount, session_id |
 | `media_sent` | already-sent ledger (PK `sub_id+media_id`) |
-| `promise` | promises made — text, due_at, resolved |
 | `mood_log` | customer mood readings — happiness/engagement/flirtiness (1–10) + session_id + at |
 
 ### Per-customer vs cross-customer
@@ -206,14 +195,13 @@ Each file has the same tables:
 Most actions open **only that customer's file** — fast and fully isolated:
 
 `profile`, `set`, `set_fact`, `set_preference`, `log_offer`, `offer_status`,
-`log_purchase`, `reserve_media`, `add_promise`, `resolve_promise`.
+`log_purchase`, `reserve_media`, `log_mood`, `mood_average`, `session_mood`.
 
-Three actions are inherently **cross-customer** and scan every customer file:
+Two actions are inherently **cross-customer** and scan every customer file:
 
 | Action | Why it must scan |
 |---|---|
 | `find` | you have a name, not an id — it checks each file |
-| `due_promises` | the reminder job wants **everyone's** overdue promises |
 | `session_events` (no sub_id) | replay a whole session across customers |
 
 To delete/export/archive one customer, you just work with their single file.
