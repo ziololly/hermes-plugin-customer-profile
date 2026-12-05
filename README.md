@@ -32,9 +32,27 @@ One tool, many actions — the model picks the action.
 
 | Action | Purpose | When / trigger |
 |---|---|---|
-| `find` | Look a customer up **by name** (display name, nickname, or a name fact). Returns their `sub_id`. | When you know the name but not the id. |
-| `set` | Update display name / nickname / timezone / notes. | When you learn a durable identity detail. |
-| `profile` | **Digest** of everything known — name, spend, computed tier, facts, preferences, open offers, promises, recent purchases. | Before replying. |
+| `find` | Look a customer up **by name or @username** (display name, telegram_username, nickname, or a name fact). Returns their `sub_id`. | When you know the name but not the id. |
+| `set` | Update display name / Telegram username / nickname / timezone / notes. | **On first contact** — store the customer's Telegram display name + @handle. |
+| `profile` | **Digest** of everything known — name, username, spend, computed tier, facts, preferences, mood, open offers, promises, recent purchases. | Before replying. |
+
+### Identity from Telegram
+
+The agent sees the customer's Telegram name in its chat context. On the **first
+reply** it stores it via `set`:
+
+- `display_name` — the Telegram display name (e.g. "Banana Split") → used as
+  the customer's name **until they tell you their real name**.
+- `telegram_username` — the `@handle` without the `@` (e.g. `bananasds`), if they have one.
+
+When the customer later gives their real name, store it as a `set_fact`
+(`first_name`/`name`) — it overrides the display name in `profile`, while the
+Telegram username is kept for lookup.
+
+**Why not name the file after the username?** A user can change their @handle
+any time, which would orphan the file. The file is named by the **numeric
+`sub_id`** (stable forever); the username + display name live *inside* it and are
+searchable via `find`.
 
 ### 1. Interaction Memory
 
@@ -174,7 +192,7 @@ Each file has the same tables:
 
 | Table | Holds |
 |---|---|
-| `subscriber` | sub_id (key), display_name, nickname, tz, notes |
+| `subscriber` | sub_id (key), display_name, telegram_username, nickname, tz, notes |
 | `fact` / `fact_history` | personal facts; latest value + full history |
 | `preference` / `preference_history` | content preferences; latest + history |
 | `offer` | offers sent — item, kind, price, status, session_id |

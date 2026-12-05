@@ -40,3 +40,21 @@ def register(ctx):
     )
     ctx.register_hook("pre_llm_call", mood.make_hook(ctx))
     logger.debug("customer_profile: registered mood_scorer task + pre_llm_call hook")
+
+    # Always-in-context instruction: store the customer's Telegram identity once.
+    ctx.register_system_prompt_section(
+        "customer_profile_identity",
+        (
+            "## Customer identity (customer_profile)\n"
+            "You have a `customer_profile` tool for exact per-customer memory. On your "
+            "FIRST reply to a customer you don't yet have a profile for, store their "
+            "Telegram identity from the chat header: call "
+            "`customer_profile(action='set', sub_id=<their id>, display_name=<their "
+            "display name>, telegram_username=<their @handle without the @>)`. Use the "
+            "display name as their name until they tell you their real name (then store "
+            "the real name as a fact). Do this ONCE per customer — if `profile` already "
+            "shows a name, skip it. Call `profile` before replying to any customer."
+        ),
+        position="after_memory",
+    )
+    logger.debug("customer_profile: registered identity system-prompt section")

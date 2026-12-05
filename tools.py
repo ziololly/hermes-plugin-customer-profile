@@ -31,10 +31,15 @@ SCHEMA: Dict[str, Any] = {
         "action='profile' returns a DIGEST of everything known about a customer "
         "(name, spend, tier, facts, preferences, open offers, promises, recent "
         "purchases) — call it before replying. "
-        "action='find' looks a customer up BY NAME (display name, nickname, or a "
-        "name fact) and returns their sub_id — use it when you know the name but "
-        "not the id. "
-        "action='set' updates the display name / nickname / timezone / notes. "
+        "action='find' looks a customer up BY NAME or @username (display name, "
+        "telegram_username, nickname, or a name fact) and returns their sub_id — "
+        "use it when you know the name but not the id. "
+        "action='set' updates the display name / Telegram username / nickname / "
+        "timezone / notes. IMPORTANT: on your FIRST reply to a customer, store "
+        "their identity from the chat header — call set with display_name (their "
+        "Telegram display name) and telegram_username (their @handle, without @, "
+        "if shown). Use the display name as their name until they tell you their "
+        "real name; store the real name later as a fact. "
         "action='set_fact' records a personal fact (mode='latest' overwrites, "
         "mode='append' keeps history). For a person's name use keys 'first_name' "
         "and 'last_name' (or 'name'), mode='latest' — storing it also sets the "
@@ -83,6 +88,7 @@ SCHEMA: Dict[str, Any] = {
             "sub_id": {"type": "string", "description": "Customer id (platform user id). Required for everything except 'find', 'session_events' and 'due_promises'."},
             "name": {"type": "string", "description": "Customer name to look up (for action='find')."},
             "display_name": {"type": "string", "description": "The customer's name/label (for action='set')."},
+            "telegram_username": {"type": "string", "description": "The customer's Telegram @handle without the @ (for action='set')."},
             "nickname": {"type": "string"},
             "tz": {"type": "string", "description": "Customer timezone."},
             "notes": {"type": "string"},
@@ -224,6 +230,7 @@ def customer_profile(args: dict, **kwargs) -> str:
             return _ok(subscriber=store.upsert_subscriber(
                 sub_id,
                 display_name=args.get("display_name"),
+                telegram_username=args.get("telegram_username"),
                 nickname=args.get("nickname"),
                 tz=args.get("tz"),
                 notes=args.get("notes"),

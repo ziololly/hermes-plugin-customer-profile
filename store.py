@@ -18,13 +18,15 @@ _SCHEMA = """
 -- Exact identity fields that are LATEST-WINS (overwrite on change).
 -- sub_id is the immutable key (platform user id). display_name is the human
 -- label — the customer's name once known — used for lookup and display.
+-- telegram_username is the @handle (no @), if the customer has one.
 CREATE TABLE IF NOT EXISTS subscriber (
-    sub_id       TEXT PRIMARY KEY,
-    display_name TEXT,
-    nickname     TEXT,
-    tz           TEXT,
-    notes        TEXT,
-    updated_at   TEXT DEFAULT (datetime('now'))
+    sub_id            TEXT PRIMARY KEY,
+    display_name      TEXT,
+    telegram_username TEXT,
+    nickname          TEXT,
+    tz                TEXT,
+    notes             TEXT,
+    updated_at        TEXT DEFAULT (datetime('now'))
 );
 
 -- Personal facts. `fact` holds the LATEST value per (sub_id,key); every value
@@ -168,7 +170,10 @@ class FanStore:
             return {r[1] for r in c.execute(f"PRAGMA table_info({table})")}
         if "display_name" not in cols("subscriber"):
             c.execute("ALTER TABLE subscriber ADD COLUMN display_name TEXT")
+        if "telegram_username" not in cols("subscriber"):
+            c.execute("ALTER TABLE subscriber ADD COLUMN telegram_username TEXT")
         c.execute("CREATE INDEX IF NOT EXISTS idx_subscriber_name ON subscriber(display_name)")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_subscriber_uname ON subscriber(telegram_username)")
 
     def _conn(self) -> sqlite3.Connection:
         c = sqlite3.connect(self.path, timeout=10)
@@ -177,7 +182,7 @@ class FanStore:
 
     # ---- subscribers / facts ---------------------------------------------
     def upsert_subscriber(self, sub_id: str, **fields) -> Dict[str, Any]:
-        allowed = {"display_name", "nickname", "tz", "notes"}
+        allowed = {"display_name", "telegram_username", "nickname", "tz", "notes"}
         cols = {k: v for k, v in fields.items() if k in allowed and v is not None}
         with self._lock, self._conn() as c:
             c.execute("INSERT OR IGNORE INTO subscriber(sub_id) VALUES (?)", (sub_id,))
@@ -195,10 +200,11 @@ class FanStore:
         return dict(row) if row else None
 
     def find_subscriber(self, name: str) -> List[Dict[str, Any]]:
-        """Look a customer up by their name/label. Matches display_name,
-        nickname, or a stored 'name'/'first_name'/'last_name' fact — case
-        insensitive. Returns ALL matches (names are not unique)."""
-        name = (name or "").strip()
+        """Look a customer up by their name/label or @username. Matches
+        display_name, telegram_username, nickname, or a stored
+        'name'/'first_name'/'last_name' fact — case insensitive. Returns ALL
+        matches (names are not unique)."""
+        name = (name or "").strip().lstrip("@")
         if not name:
             return []
         like = f"%{name.lower()}%"
@@ -206,12 +212,13 @@ class FanStore:
             rows = c.execute(
                 "SELECT DISTINCT s.* FROM subscriber s "
                 "LEFT JOIN fact f ON f.sub_id = s.sub_id "
-                "WHERE lower(COALESCE(s.display_name,'')) LIKE ? "
-                "   OR lower(COALESCE(s.nickname,''))     LIKE ? "
+                "WHERE lower(COALESCE(s.display_name,''))      LIKE ? "
+                "   OR lower(COALESCE(s.telegram_username,'')) LIKE ? "
+                "   OR lower(COALESCE(s.nickname,''))          LIKE ? "
                 "   OR (f.key IN ('name','first_name','last_name','full_name') "
                 "       AND lower(COALESCE(f.value,'')) LIKE ?) "
                 "ORDER BY s.updated_at DESC",
-                (like, like, like),
+                (like, like, like, like),
             ).fetchall()
         return [dict(r) for r in rows]
 
@@ -501,6 +508,7 @@ class FanStore:
         return {
             "sub_id": sub_id,
             "display_name": display_name,
+            "telegram_username": (sub or {}).get("telegram_username"),
             "subscriber": sub,
             "spending": {"lifetime_spend": spend, "tier": compute_tier(spend)},
             "facts": facts,
