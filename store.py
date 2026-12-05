@@ -1,0 +1,403 @@
+"""SQLite data layer for the fanmem plugin.
+
+One file, one table per concern. Nothing here is inferred by an LLM: every row
+is written by an explicit tool call from a real event (a payment, a send, a
+promise made). The spending tier is COMPUTED from the purchase log on read,
+never stored as a hand-set fact — so it can never drift from reality.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+_SCHEMA = """
+-- Exact identity fields that are LATEST-WINS (overwrite on change).
+-- sub_id is the immutable key (platform user id). display_name is the human
+-- label — the customer's name once known — used for lookup and display.
+CREATE TABLE IF NOT EXISTS subscriber (
+    sub_id       TEXT PRIMARY KEY,
+    display_name TEXT,
+    nickname     TEXT,
+    tz           TEXT,
+    notes        TEXT,
+    updated_at   TEXT DEFAULT (datetime('now'))
+);
+
+-- Personal facts. `fact` holds the LATEST value per (sub_id,key); every value
+-- ever seen is also appended to `fact_history`, so a changed fact keeps its past
+-- ("likes cats" -> "likes burgers" both survive, timestamped).
+CREATE TABLE IF NOT EXISTS fact (
+    sub_id     TEXT NOT NULL,
+    key        TEXT NOT NULL,
+    value      TEXT,
+    mode       TEXT NOT NULL DEFAULT 'latest',   -- latest | append
+    updated_at TEXT DEFAULT (datetime('now')),
+    PRIMARY KEY (sub_id, key)
+);
+CREATE TABLE IF NOT EXISTS fact_history (
+    id   INTEGER PRIMARY KEY AUTOINCREMENT,
+    sub_id TEXT NOT NULL,
+    key    TEXT NOT NULL,
+    value  TEXT,
+    at     TEXT DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_fact_history_sub ON fact_history(sub_id, key);
+
+-- Preferences (themes, outfits, dynamics, pacing). Same append+latest pattern.
+CREATE TABLE IF NOT EXISTS preference (
+    sub_id     TEXT NOT NULL,
+    key        TEXT NOT NULL,
+    value      TEXT,
+    updated_at TEXT DEFAULT (datetime('now')),
+    PRIMARY KEY (sub_id, key)
+);
+CREATE TABLE IF NOT EXISTS preference_history (
+    id   INTEGER PRIMARY KEY AUTOINCREMENT,
+    sub_id TEXT NOT NULL,
+    key    TEXT NOT NULL,
+    value  TEXT,
+    at     TEXT DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_pref_history_sub ON preference_history(sub_id, key);
+
+-- Offers sent to a subscriber. status: pending | accepted | declined | ignored.
+-- session_id links the offer to the chat session it happened in.
+CREATE TABLE IF NOT EXISTS offer (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    sub_id     TEXT NOT NULL,
+    item_id    TEXT NOT NULL,
+    kind       TEXT,                              -- image | video | custom
+    price      REAL,
+    status     TEXT NOT NULL DEFAULT 'pending',
+    session_id TEXT,
+    created_at TEXT DEFAULT (datetime('now')),
+    updated_at TEXT DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_offer_sub ON offer(sub_id, status);
+CREATE INDEX IF NOT EXISTS idx_offer_session ON offer(session_id);
+
+-- Real payments. The money record. Never wiped.
+CREATE TABLE IF NOT EXISTS purchase (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    sub_id     TEXT NOT NULL,
+    item_id    TEXT NOT NULL,
+    kind       TEXT,                              -- image | video | custom | tip
+    amount     REAL DEFAULT 0,
+    session_id TEXT,
+    at         TEXT DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_purchase_sub ON purchase(sub_id);
+CREATE INDEX IF NOT EXISTS idx_purchase_session ON purchase(session_id);
+
+-- Media-sent ledger. One row per (sub, media). `reserve_media` inserts here
+-- atomically; a duplicate is detected by the UNIQUE constraint, not by a
+-- separate check-then-write (which could race).
+CREATE TABLE IF NOT EXISTS media_sent (
+    sub_id     TEXT NOT NULL,
+    media_id   TEXT NOT NULL,
+    session_id TEXT,
+    at         TEXT DEFAULT (datetime('now')),
+    PRIMARY KEY (sub_id, media_id)
+);
+CREATE INDEX IF NOT EXISTS idx_media_sent_session ON media_sent(session_id);
+
+-- Promises the agent made. Stores the hook; `due_at` lets a scheduled job
+-- remind; `resolved` closes it.
+CREATE TABLE IF NOT EXISTS promise (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    sub_id      TEXT NOT NULL,
+    text        TEXT NOT NULL,
+    due_at      TEXT,
+    resolved    INTEGER NOT NULL DEFAULT 0,
+    created_at  TEXT DEFAULT (datetime('now')),
+    resolved_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_promise_open ON promise(sub_id, resolved);
+CREATE INDEX IF NOT EXISTS idx_promise_due ON promise(resolved, due_at);
+"""
+
+
+# ---- spending tier: computed, never stored ---------------------------------
+# Tiers are thresholds on lifetime spend. Tune freely; they are code, not data.
+_TIER_WHALE = 500.0
+_TIER_CUSTOMER = 100.0
+
+
+def compute_tier(lifetime_spend: float) -> str:
+    if lifetime_spend >= _TIER_WHALE:
+        return "whale"
+    if lifetime_spend >= _TIER_CUSTOMER:
+        return "customer"
+    if lifetime_spend > 0:
+        return "ppv"
+    return "freeloader"
+
+
+class FanStore:
+    def __init__(self, path: Path | str):
+        self.path = str(path)
+        self._lock = threading.Lock()
+        Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+        with self._conn() as c:
+            c.executescript(_SCHEMA)
+            self._migrate(c)
+
+    @staticmethod
+    def _migrate(c: sqlite3.Connection) -> None:
+        """Add columns that older DB files predate. CREATE TABLE IF NOT EXISTS
+        does not alter an existing table, so schema growth needs this."""
+        def cols(table: str) -> set:
+            return {r[1] for r in c.execute(f"PRAGMA table_info({table})")}
+        if "display_name" not in cols("subscriber"):
+            c.execute("ALTER TABLE subscriber ADD COLUMN display_name TEXT")
+        c.execute("CREATE INDEX IF NOT EXISTS idx_subscriber_name ON subscriber(display_name)")
+
+    def _conn(self) -> sqlite3.Connection:
+        c = sqlite3.connect(self.path, timeout=10)
+        c.row_factory = sqlite3.Row
+        return c
+
+    # ---- subscribers / facts ---------------------------------------------
+    def upsert_subscriber(self, sub_id: str, **fields) -> Dict[str, Any]:
+        allowed = {"display_name", "nickname", "tz", "notes"}
+        cols = {k: v for k, v in fields.items() if k in allowed and v is not None}
+        with self._lock, self._conn() as c:
+            c.execute("INSERT OR IGNORE INTO subscriber(sub_id) VALUES (?)", (sub_id,))
+            if cols:
+                sets = ", ".join(f"{k}=?" for k in cols)
+                c.execute(
+                    f"UPDATE subscriber SET {sets}, updated_at=datetime('now') WHERE sub_id=?",
+                    (*cols.values(), sub_id),
+                )
+        return self.get_subscriber(sub_id) or {"sub_id": sub_id}
+
+    def get_subscriber(self, sub_id: str) -> Optional[Dict[str, Any]]:
+        with self._conn() as c:
+            row = c.execute("SELECT * FROM subscriber WHERE sub_id=?", (sub_id,)).fetchone()
+        return dict(row) if row else None
+
+    def find_subscriber(self, name: str) -> List[Dict[str, Any]]:
+        """Look a customer up by their name/label. Matches display_name,
+        nickname, or a stored 'name'/'first_name'/'last_name' fact — case
+        insensitive. Returns ALL matches (names are not unique)."""
+        name = (name or "").strip()
+        if not name:
+            return []
+        like = f"%{name.lower()}%"
+        with self._conn() as c:
+            rows = c.execute(
+                "SELECT DISTINCT s.* FROM subscriber s "
+                "LEFT JOIN fact f ON f.sub_id = s.sub_id "
+                "WHERE lower(COALESCE(s.display_name,'')) LIKE ? "
+                "   OR lower(COALESCE(s.nickname,''))     LIKE ? "
+                "   OR (f.key IN ('name','first_name','last_name','full_name') "
+                "       AND lower(COALESCE(f.value,'')) LIKE ?) "
+                "ORDER BY s.updated_at DESC",
+                (like, like, like),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def set_fact(self, sub_id: str, key: str, value: Any, mode: str = "latest") -> Dict[str, Any]:
+        """mode='latest' overwrites (timezone, name); mode='append' keeps history
+        (likes, hobbies, milestones) — both are always written to *_history."""
+        if mode not in {"latest", "append"}:
+            raise ValueError(f"bad fact mode: {mode}")
+        if not isinstance(value, str):
+            value = json.dumps(value, ensure_ascii=False)
+        with self._lock, self._conn() as c:
+            c.execute(
+                "INSERT INTO fact(sub_id,key,value,mode,updated_at) VALUES (?,?,?,?,datetime('now')) "
+                "ON CONFLICT(sub_id,key) DO UPDATE SET value=excluded.value, "
+                "mode=excluded.mode, updated_at=excluded.updated_at",
+                (sub_id, key, value, mode),
+            )
+            c.execute(
+                "INSERT INTO fact_history(sub_id,key,value) VALUES (?,?,?)",
+                (sub_id, key, value),
+            )
+            # Keep the human label in sync when any name part is stored.
+            if key in ("name", "full_name", "first_name", "last_name"):
+                c.execute("INSERT OR IGNORE INTO subscriber(sub_id) VALUES (?)", (sub_id,))
+                parts = {r["key"]: r["value"] for r in c.execute(
+                    "SELECT key, value FROM fact WHERE sub_id=? AND key IN "
+                    "('name','full_name','first_name','last_name')", (sub_id,))}
+                label = (parts.get("full_name") or parts.get("name")
+                         or " ".join(x for x in (parts.get("first_name"),
+                                                 parts.get("last_name")) if x)
+                         or parts.get("first_name"))
+                if label:
+                    c.execute("UPDATE subscriber SET display_name=?, updated_at=datetime('now') "
+                              "WHERE sub_id=?", (label, sub_id))
+        return {"sub_id": sub_id, "key": key, "value": value, "mode": mode}
+
+    def facts(self, sub_id: str) -> Dict[str, Any]:
+        with self._conn() as c:
+            latest = {r["key"]: r["value"] for r in c.execute(
+                "SELECT key, value FROM fact WHERE sub_id=?", (sub_id,))}
+            hist = [dict(r) for r in c.execute(
+                "SELECT key, value, at FROM fact_history WHERE sub_id=? ORDER BY at", (sub_id,))]
+        return {"latest": latest, "history": hist}
+
+    def set_preference(self, sub_id: str, key: str, value: Any) -> Dict[str, Any]:
+        if not isinstance(value, str):
+            value = json.dumps(value, ensure_ascii=False)
+        with self._lock, self._conn() as c:
+            c.execute(
+                "INSERT INTO preference(sub_id,key,value,updated_at) VALUES (?,?,?,datetime('now')) "
+                "ON CONFLICT(sub_id,key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                (sub_id, key, value),
+            )
+            c.execute("INSERT INTO preference_history(sub_id,key,value) VALUES (?,?,?)",
+                      (sub_id, key, value))
+        return {"sub_id": sub_id, "key": key, "value": value}
+
+    def preferences(self, sub_id: str) -> Dict[str, Any]:
+        with self._conn() as c:
+            latest = {r["key"]: r["value"] for r in c.execute(
+                "SELECT key, value FROM preference WHERE sub_id=?", (sub_id,))}
+            hist = [dict(r) for r in c.execute(
+                "SELECT key, value, at FROM preference_history WHERE sub_id=? ORDER BY at", (sub_id,))]
+        return {"latest": latest, "history": hist}
+
+    # ---- offers / purchases (accept & decline) ----------------------------
+    def log_offer(self, sub_id: str, item_id: str, kind: Optional[str],
+                  price: Optional[float], session_id: Optional[str] = None) -> Dict[str, Any]:
+        with self._lock, self._conn() as c:
+            cur = c.execute(
+                "INSERT INTO offer(sub_id,item_id,kind,price,status,session_id) "
+                "VALUES (?,?,?,?, 'pending', ?)",
+                (sub_id, item_id, kind, price, session_id),
+            )
+            oid = cur.lastrowid
+        return {"id": oid, "sub_id": sub_id, "item_id": item_id, "kind": kind,
+                "price": price, "status": "pending", "session_id": session_id}
+
+    def set_offer_status(self, offer_id: int, status: str) -> bool:
+        if status not in {"pending", "accepted", "declined", "ignored"}:
+            raise ValueError(f"bad offer status: {status}")
+        with self._lock, self._conn() as c:
+            cur = c.execute("UPDATE offer SET status=?, updated_at=datetime('now') WHERE id=?",
+                            (status, offer_id))
+        return cur.rowcount > 0
+
+    def log_purchase(self, sub_id: str, item_id: str, kind: Optional[str] = None,
+                     amount: float = 0.0, session_id: Optional[str] = None) -> Dict[str, Any]:
+        with self._lock, self._conn() as c:
+            cur = c.execute(
+                "INSERT INTO purchase(sub_id,item_id,kind,amount,session_id) VALUES (?,?,?,?,?)",
+                (sub_id, item_id, kind, amount, session_id),
+            )
+            pid = cur.lastrowid
+        return {"id": pid, "sub_id": sub_id, "item_id": item_id, "kind": kind,
+                "amount": amount, "session_id": session_id}
+
+    def offers(self, sub_id: str, limit: int = 50) -> List[Dict[str, Any]]:
+        with self._conn() as c:
+            rows = c.execute("SELECT * FROM offer WHERE sub_id=? ORDER BY created_at DESC LIMIT ?",
+                             (sub_id, limit)).fetchall()
+        return [dict(r) for r in rows]
+
+    def purchases(self, sub_id: str, limit: int = 50) -> List[Dict[str, Any]]:
+        with self._conn() as c:
+            rows = c.execute("SELECT * FROM purchase WHERE sub_id=? ORDER BY at DESC LIMIT ?",
+                             (sub_id, limit)).fetchall()
+        return [dict(r) for r in rows]
+
+    def lifetime_spend(self, sub_id: str) -> float:
+        with self._conn() as c:
+            row = c.execute("SELECT COALESCE(SUM(amount),0) AS s FROM purchase WHERE sub_id=?",
+                            (sub_id,)).fetchone()
+        return float(row["s"] or 0)
+
+    def session_events(self, session_id: str, sub_id: Optional[str] = None) -> Dict[str, Any]:
+        """Everything offered and bought in one session — the auto-research replay."""
+        def q(sql, *params):
+            with self._conn() as c:
+                return [dict(r) for r in c.execute(sql, params).fetchall()]
+        sub_clause = " AND sub_id=?" if sub_id else ""
+        args = (session_id, sub_id) if sub_id else (session_id,)
+        return {
+            "session_id": session_id,
+            "sub_id": sub_id,
+            "offers": q(f"SELECT * FROM offer WHERE session_id=?{sub_clause} ORDER BY created_at", *args),
+            "purchases": q(f"SELECT * FROM purchase WHERE session_id=?{sub_clause} ORDER BY at", *args),
+        }
+
+    # ---- media dedupe -----------------------------------------------------
+    def reserve_media(self, sub_id: str, media_id: str,
+                      session_id: Optional[str] = None) -> Dict[str, Any]:
+        """Atomic check-and-record. Returns duplicate=True (and writes nothing)
+        if this media was already sent to this subscriber."""
+        with self._lock, self._conn() as c:
+            try:
+                c.execute("INSERT INTO media_sent(sub_id,media_id,session_id) VALUES (?,?,?)",
+                          (sub_id, media_id, session_id))
+                duplicate = False
+            except sqlite3.IntegrityError:
+                duplicate = True
+        return {"sub_id": sub_id, "media_id": media_id, "duplicate": duplicate}
+
+    def media_sent(self, sub_id: str, limit: int = 200) -> List[Dict[str, Any]]:
+        with self._conn() as c:
+            rows = c.execute("SELECT * FROM media_sent WHERE sub_id=? ORDER BY at DESC LIMIT ?",
+                             (sub_id, limit)).fetchall()
+        return [dict(r) for r in rows]
+
+    # ---- promises ---------------------------------------------------------
+    def add_promise(self, sub_id: str, text: str, due_at: Optional[str] = None) -> Dict[str, Any]:
+        with self._lock, self._conn() as c:
+            cur = c.execute("INSERT INTO promise(sub_id,text,due_at) VALUES (?,?,?)",
+                            (sub_id, text, due_at))
+        return {"id": cur.lastrowid, "sub_id": sub_id, "text": text,
+                "due_at": due_at, "resolved": False}
+
+    def resolve_promise(self, promise_id: int) -> bool:
+        with self._lock, self._conn() as c:
+            cur = c.execute("UPDATE promise SET resolved=1, resolved_at=datetime('now') WHERE id=?",
+                            (promise_id,))
+        return cur.rowcount > 0
+
+    def open_promises(self, sub_id: str) -> List[Dict[str, Any]]:
+        with self._conn() as c:
+            rows = c.execute("SELECT * FROM promise WHERE sub_id=? AND resolved=0 "
+                             "ORDER BY created_at DESC", (sub_id,)).fetchall()
+        return [dict(r) for r in rows]
+
+    def due_promises(self, before: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Open promises whose due_at has passed — used by the reminder job."""
+        sql = "SELECT * FROM promise WHERE resolved=0 AND due_at IS NOT NULL"
+        params: tuple = ()
+        if before:
+            sql += " AND due_at <= ?"
+            params = (before,)
+        sql += " ORDER BY due_at"
+        with self._conn() as c:
+            return [dict(r) for r in c.execute(sql, params).fetchall()]
+
+    # ---- digest -----------------------------------------------------------
+    def profile(self, sub_id: str) -> Dict[str, Any]:
+        """Everything the agent needs before replying — a DIGEST, not a dump."""
+        spend = self.lifetime_spend(sub_id)
+        with self._conn() as c:
+            offers_open = c.execute(
+                "SELECT COUNT(*) AS n FROM offer WHERE sub_id=? AND status IN ('pending','ignored')",
+                (sub_id,)).fetchone()["n"]
+        sub = self.get_subscriber(sub_id)
+        facts = self.facts(sub_id)["latest"]
+        # The customer's name, if we have it — label first, else a name fact.
+        display_name = (sub or {}).get("display_name") or facts.get("name") or facts.get("full_name")
+        return {
+            "sub_id": sub_id,
+            "display_name": display_name,
+            "subscriber": sub,
+            "spending": {"lifetime_spend": spend, "tier": compute_tier(spend)},
+            "facts": facts,
+            "preferences": self.preferences(sub_id)["latest"],
+            "open_offers": offers_open,
+            "open_promises": self.open_promises(sub_id),
+            "recent_purchases": self.purchases(sub_id, limit=5),
+        }

@@ -1,0 +1,23 @@
+# Hermes plugin: customer_profile — exact per-customer memory.
+#
+# The "must never be guessed" half of a fan/subscription bot's memory:
+# purchases & declines, media-sent dedupe, personal facts,
+# preferences, promises, and the computed spending tier.
+#
+# Each customer profile is keyed by sub_id (immutable platform id) and
+# LABELED by the customer's name once known, so profiles are findable by name.
+#
+# Fuzzy "who is this person" modelling (vibe, rapport) is Honcho's job —
+# deliberately NOT here. This plugin holds only the hard facts.
+name: customer_profile
+version: '0.1.0'
+description: Exact per-customer memory — purchases, declines, media dedupe, facts, preferences, promises, spending tier. Keyed by sub_id, labeled by customer name.
+author: ziololly
+license: MIT
+homepage: https://github.com/ziololly/hermes-plugin-customer-profile
+kind: standalone
+provides_tools:
+  - customer_profile
+manifest_version: 2
+api_version: 1
+tags: [memory, crm, monetization]
