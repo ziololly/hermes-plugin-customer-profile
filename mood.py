@@ -19,6 +19,7 @@ can pin to any provider/model in config.yaml.
 
 from __future__ import annotations
 
+import json
 import logging
 from typing import Any, Optional
 
@@ -38,7 +39,9 @@ _RUBRIC = (
     "IMPORTANT: if the message carries no real emotional signal (a bare 'ok', 'lol', "
     "'k', 'yes', a logistics-only line, or an emoji with no context), set skip=true and "
     "omit the scores. Do NOT invent a reading. Do NOT treat the customer's spending or "
-    "engagement as proof of happiness or affection."
+    "engagement as proof of happiness or affection.\n\n"
+    "Reply with ONLY a JSON object, no prose, no code fences: "
+    '{"skip": false, "happiness": 1-10, "engagement": 1-10, "flirtiness": 1-10, "reason": "short"}'
 )
 
 _SCHEMA: dict[str, Any] = {
@@ -54,21 +57,44 @@ _SCHEMA: dict[str, Any] = {
 }
 
 
+def _extract_json(text: str) -> Optional[dict]:
+    """Pull a JSON object out of a model reply that may wrap it in prose/fences."""
+    if not isinstance(text, str):
+        return None
+    t = text.strip()
+    if t.startswith("```"):
+        t = t.split("```")[1] if "```" in t[3:] else t[3:]
+        t = t.lstrip("json").strip() if t.lstrip().startswith("json") else t
+    start, end = t.find("{"), t.rfind("}")
+    if start == -1 or end == -1 or end <= start:
+        return None
+    try:
+        return json.loads(t[start:end + 1])
+    except (TypeError, ValueError):
+        return None
+
+
 def _score_and_store(ctx: Any, *, sub_id: str, message: str, session_id: Optional[str]) -> Optional[dict]:
-    """One System-1 call → one mood_log row. Returns the stored reading or None."""
+    """One System-1 call → one mood_log row. Returns the stored reading or None.
+
+    Uses a plain chat call with the JSON shape described in the prompt and parses
+    it here — robust against routers (e.g. typesafe/jev-router) that route to
+    backends which ignore schema-constrained response_format.
+    """
     if not message or not message.strip():
         return None
-    result = ctx.llm.complete_structured(
-        instructions=_RUBRIC,
-        input=[{"type": "text", "text": message}],
-        json_schema=_SCHEMA,
-        schema_name="mood.reading",
+    result = ctx.llm.complete(
+        messages=[
+            {"role": "system", "content": _RUBRIC},
+            {"role": "user", "content": message},
+        ],
         temperature=0.0,
-        max_tokens=128,
+        max_tokens=200,
         purpose="customer_profile.mood",
         task="mood_scorer",
     )
-    data = result.parsed
+    # Prefer the host-parsed object if it managed one; else parse the text.
+    data = getattr(result, "parsed", None) or _extract_json(getattr(result, "text", ""))
     if not isinstance(data, dict) or data.get("skip"):
         return None  # neutral / no signal → store nothing
     # keep only valid 1..10 ints; at least one required
