@@ -39,7 +39,11 @@ SCHEMA: Dict[str, Any] = {
         "mode='append' keeps history). For a person's name use keys 'first_name' "
         "and 'last_name' (or 'name'), mode='latest' — storing it also sets the "
         "profile's display name. "
-        "action='set_preference' records a content/roleplay preference. "
+        "action='set_preference' records what the customer LIKES (content themes, "
+        "outfits, roleplay, pacing). Use mode='append' (default) for things they "
+        "like more of — 'likes gym' then 'likes swimsuit' keeps BOTH in a list; "
+        "mode='latest' for a single value (e.g. pacing). Things they LIKE go here; "
+        "true facts ABOUT them (name, job, city) go in set_fact. "
         "action='log_offer' records an offer you just sent (image/video/custom, "
         "with price). "
         "action='offer_status' marks an offer accepted/declined/ignored. "
@@ -87,8 +91,9 @@ SCHEMA: Dict[str, Any] = {
             "mode": {
                 "type": "string",
                 "enum": ["latest", "append"],
-                "description": "Fact storage: 'latest' overwrites (name, timezone); "
-                "'append' keeps history (likes, hobbies).",
+                "description": "For set_fact and set_preference. 'append' keeps a "
+                "growing list (things they like more of: likes, hobbies, themes); "
+                "'latest' overwrites with a single value (name, timezone, pacing).",
             },
             "item_id": {"type": "string", "description": "Media/item id being offered or bought."},
             "kind": {"type": "string", "enum": ["image", "video", "custom", "tip"]},
@@ -230,7 +235,9 @@ def customer_profile(args: dict, **kwargs) -> str:
                 args.get("mode") or "latest"))
 
         if action == "set_preference":
-            return _ok(preference=store.set_preference(sub_id, args["key"], args.get("value")))
+            return _ok(preference=store.set_preference(
+                sub_id, args["key"], args.get("value"),
+                args.get("mode") or "append"))
 
         if action == "log_offer":
             return _ok(offer=store.log_offer(

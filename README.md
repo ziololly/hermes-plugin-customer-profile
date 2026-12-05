@@ -60,21 +60,52 @@ One tool, many actions — the model picks the action.
 
 ### 1c. Mood (customer's, not the agent's)
 
-Mood is three small integers, refreshed on read — no PAD, no confidence fields:
+Mood is scored **automatically** by a small dedicated model — the main agent
+does not score it. Every inbound customer message fires a `pre_llm_call` hook;
+the plugin hands the message to a cheap System-1 model and stores one reading.
+
+Three 1–10 scores:
 
 - **happiness** 1–10 — is he in a good mood?
 - **engagement** 1–10 — is he invested in the conversation?
 - **flirtiness** 1–10 — how hot is the tone?
 
-**Storage:** raw readings only, in the customer's own file.
-**Summaries:** computed on read, never stored (so they can't go stale).
+**Storage:** raw readings only, in the customer's own file — **one row per
+message**. Summaries are computed on read, never stored.
 
-Rules baked into the tool description:
+**How it runs:**
 
-- Log the **customer's** mood — never the agent's.
-- Skip neutral / ambiguous messages; don't invent a reading when evidence is thin.
-- **Never** treat engagement or spending as proof of happiness or affection.
-- Never use emotional vulnerability to pressure a purchase.
+```
+customer message
+  → pre_llm_call hook fires (user_message + sender_id + session_id)
+  → ctx.llm.complete_structured(...)   ← cheap model, temperature 0
+  → model scores: happiness / engagement / flirtiness  (or skip=true)
+  → one row written to mood_log
+  → the agent's turn is untouched
+```
+
+**Rules baked in:**
+
+- Scores the **customer's** mood — never the agent's own message.
+- Neutral / ambiguous messages → the model returns `skip=true`, **nothing is stored**.
+- Engagement is its own dimension — never read as proof of happiness or affection.
+- Never uses emotional vulnerability to pressure a purchase.
+
+**Model:** pinned to the `mood_scorer` auxiliary task (default
+`openrouter` / `openai/gpt-4o-mini`, temperature 0). Override it in
+`config.yaml`:
+
+```yaml
+auxiliary:
+  mood_scorer:
+    provider: openrouter
+    model: openai/gpt-4o-mini
+```
+
+The call uses **host-owned credentials** — the plugin never sees an API key.
+
+Manual actions (`log_mood`, `mood_average`, `session_mood`) still exist if you
+want to score or read by hand.
 
 ### Read / research
 

@@ -2,22 +2,27 @@
 #
 # The "must never be guessed" half of a fan/subscription bot's memory:
 # purchases & declines, media-sent dedupe, personal facts,
-# preferences, promises, and the computed spending tier.
+# preferences, promises, mood readings, and the computed spending tier.
 #
 # Each customer profile is keyed by sub_id (immutable platform id) and
 # LABELED by the customer's name once known, so profiles are findable by name.
 #
+# Registers an automatic mood scorer (pre_llm_call hook + mood_scorer
+# auxiliary task) that scores the customer's mood on each inbound message.
+#
 # Fuzzy "who is this person" modelling (vibe, rapport) is Honcho's job —
 # deliberately NOT here. This plugin holds only the hard facts.
 name: customer_profile
-version: '0.2.0'
-description: Exact per-customer memory — purchases, declines, media dedupe, facts, preferences, promises, mood (happiness/engagement/flirtiness), spending tier. One file per customer, keyed by sub_id, labeled by name.
+version: '0.3.0'
+description: Exact per-customer memory — purchases, declines, media dedupe, facts, preferences, promises, automatic mood scoring, spending tier. One file per customer, keyed by sub_id, labeled by name.
 author: ziololly
 license: MIT
 homepage: https://github.com/ziololly/hermes-plugin-customer-profile
 kind: standalone
 provides_tools:
   - customer_profile
+provides_hooks:
+  - pre_llm_call
 manifest_version: 2
 api_version: 1
 tags: [memory, crm, monetization]

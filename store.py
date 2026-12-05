@@ -256,18 +256,38 @@ class FanStore:
                 "SELECT key, value, at FROM fact_history WHERE sub_id=? ORDER BY at", (sub_id,))]
         return {"latest": latest, "history": hist}
 
-    def set_preference(self, sub_id: str, key: str, value: Any) -> Dict[str, Any]:
-        if not isinstance(value, str):
-            value = json.dumps(value, ensure_ascii=False)
+    def set_preference(self, sub_id: str, key: str, value: Any,
+                       mode: str = "append") -> Dict[str, Any]:
+        """mode='append' (default) adds the value to a growing list under `key`
+        (deduped), so 'likes gym' then 'likes swimsuit' keeps BOTH.
+        mode='latest' overwrites with a single value (for one-value prefs like
+        pacing). Every write is also logged to preference_history."""
+        if mode not in {"append", "latest"}:
+            raise ValueError(f"bad preference mode: {mode}")
+        raw = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
         with self._lock, self._conn() as c:
+            if mode == "append":
+                row = c.execute("SELECT value FROM preference WHERE sub_id=? AND key=?",
+                                (sub_id, key)).fetchone()
+                try:
+                    current = json.loads(row["value"]) if row else []
+                except (TypeError, ValueError):
+                    current = []
+                if not isinstance(current, list):
+                    current = [current]
+                if raw not in current:
+                    current.append(raw)
+                stored = json.dumps(current, ensure_ascii=False)
+            else:
+                stored = raw
             c.execute(
                 "INSERT INTO preference(sub_id,key,value,updated_at) VALUES (?,?,?,datetime('now')) "
                 "ON CONFLICT(sub_id,key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
-                (sub_id, key, value),
+                (sub_id, key, stored),
             )
             c.execute("INSERT INTO preference_history(sub_id,key,value) VALUES (?,?,?)",
-                      (sub_id, key, value))
-        return {"sub_id": sub_id, "key": key, "value": value}
+                      (sub_id, key, raw))
+        return {"sub_id": sub_id, "key": key, "value": stored, "mode": mode}
 
     def preferences(self, sub_id: str) -> Dict[str, Any]:
         with self._conn() as c:
@@ -275,6 +295,12 @@ class FanStore:
                 "SELECT key, value FROM preference WHERE sub_id=?", (sub_id,))}
             hist = [dict(r) for r in c.execute(
                 "SELECT key, value, at FROM preference_history WHERE sub_id=? ORDER BY at", (sub_id,))]
+        # decode list values so callers see the real list, not a JSON string
+        for k, v in list(latest.items()):
+            try:
+                latest[k] = json.loads(v)
+            except (TypeError, ValueError):
+                pass
         return {"latest": latest, "history": hist}
 
     # ---- offers / purchases (accept & decline) ----------------------------
