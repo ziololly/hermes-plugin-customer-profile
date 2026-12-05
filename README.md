@@ -92,14 +92,14 @@ customer message
 - Never uses emotional vulnerability to pressure a purchase.
 
 **Model:** pinned to the `mood_scorer` auxiliary task (default
-`openrouter` / `typesafe/jev-router`, temperature 0). Override it in
+`openrouter` / `openai/gpt-4o-mini`, temperature 0). Override it in
 `config.yaml`:
 
 ```yaml
 auxiliary:
   mood_scorer:
     provider: openrouter
-    model: typesafe/jev-router
+    model: openai/gpt-4o-mini
 ```
 
 The call uses **host-owned credentials** — the plugin never sees an API key.

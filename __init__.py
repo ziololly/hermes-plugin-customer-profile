@@ -36,7 +36,7 @@ def register(ctx):
         "mood_scorer",
         display_name="Mood scorer",
         description="Scores a fan's mood (happiness/engagement/flirtiness 1-10) per message.",
-        defaults={"provider": "openrouter", "model": "typesafe/jev-router"},
+        defaults={"provider": "openrouter", "model": "openai/gpt-4o-mini"},
     )
     ctx.register_hook("pre_llm_call", mood.make_hook(ctx))
     logger.debug("customer_profile: registered mood_scorer task + pre_llm_call hook")
