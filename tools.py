@@ -47,6 +47,14 @@ SCHEMA: Dict[str, Any] = {
         "action='reserve_media' ATOMICALLY checks-and-records a media send: call "
         "it BEFORE sending, and if it returns duplicate=true do NOT send — pick "
         "another. "
+        "action='log_mood' records the CUSTOMER's mood as three 1..10 scores "
+        "(happiness, engagement, flirtiness) — NEVER the agent's own mood, and "
+        "only when there is real evidence; if the message is neutral or the "
+        "signal is unclear, SKIP it rather than inventing a reading. Do not treat "
+        "engagement or spending as proof of happiness or affection. "
+        "action='mood_average' returns the plain 24h average + the latest reading "
+        "(use it to sense how the customer feels right now). "
+        "action='session_mood' returns the average over one session. "
         "action='add_promise' records a promise you made; 'resolve_promise' closes "
         "it. "
         "action='session_events' replays everything offered and bought in one "
@@ -62,6 +70,7 @@ SCHEMA: Dict[str, Any] = {
                 "enum": [
                     "profile", "find", "set", "set_fact", "set_preference",
                     "log_offer", "offer_status", "log_purchase", "reserve_media",
+                    "log_mood", "mood_average", "session_mood",
                     "add_promise", "resolve_promise",
                     "session_events", "due_promises",
                 ],
@@ -88,6 +97,10 @@ SCHEMA: Dict[str, Any] = {
             "offer_id": {"type": "integer"},
             "status": {"type": "string", "enum": ["pending", "accepted", "declined", "ignored"]},
             "media_id": {"type": "string", "description": "Media id to reserve before sending."},
+            "happiness": {"type": "integer", "description": "Customer's happiness, 1-10 (for action='log_mood')."},
+            "engagement": {"type": "integer", "description": "Customer's engagement, 1-10 (for action='log_mood')."},
+            "flirtiness": {"type": "integer", "description": "Customer's flirtiness, 1-10 (for action='log_mood')."},
+            "hours": {"type": "integer", "description": "Window for mood_average in hours (default 24)."},
             "text": {"type": "string", "description": "The promise you made."},
             "due_at": {"type": "string", "description": "ISO timestamp or free text."},
             "promise_id": {"type": "integer"},
@@ -239,6 +252,26 @@ def customer_profile(args: dict, **kwargs) -> str:
                            "send it, pick another." if res["duplicate"]
                            else "recorded, safe to send")
             return _ok(**res)
+
+        if action == "log_mood":
+            mood = store.log_mood(
+                sub_id,
+                happiness=args.get("happiness"),
+                engagement=args.get("engagement"),
+                flirtiness=args.get("flirtiness"),
+                session_id=session_id,
+            )
+            return _ok(mood=mood)
+
+        if action == "mood_average":
+            hours = int(args.get("hours") or 24)
+            return _ok(mood=store.mood_average(sub_id, hours=hours))
+
+        if action == "session_mood":
+            sid = args.get("session_id") or session_id
+            if not sid:
+                return _err("session_id is required (or pass it explicitly)")
+            return _ok(mood=store.session_mood(sub_id, sid))
 
         if action == "add_promise":
             return _ok(promise=store.add_promise(sub_id, args["text"], args.get("due_at")))

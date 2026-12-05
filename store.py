@@ -118,6 +118,20 @@ CREATE TABLE IF NOT EXISTS promise (
 );
 CREATE INDEX IF NOT EXISTS idx_promise_open ON promise(sub_id, resolved);
 CREATE INDEX IF NOT EXISTS idx_promise_due ON promise(resolved, due_at);
+
+-- Mood readings. One row per observation of the CUSTOMER's mood (never the
+-- agent's). Three 1..10 scores; summaries are computed on read, never stored.
+CREATE TABLE IF NOT EXISTS mood_log (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    sub_id     TEXT NOT NULL,
+    session_id TEXT,
+    happiness  INTEGER,
+    engagement INTEGER,
+    flirtiness INTEGER,
+    at         TEXT DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_mood_time ON mood_log(sub_id, at);
+CREATE INDEX IF NOT EXISTS idx_mood_session ON mood_log(sub_id, session_id);
 """
 
 
@@ -378,6 +392,74 @@ class FanStore:
         with self._conn() as c:
             return [dict(r) for r in c.execute(sql, params).fetchall()]
 
+    # ---- mood -------------------------------------------------------------
+    def log_mood(self, sub_id: str, happiness: Optional[int] = None,
+                 engagement: Optional[int] = None, flirtiness: Optional[int] = None,
+                 session_id: Optional[str] = None) -> Dict[str, Any]:
+        """Record one observation of the CUSTOMER's mood. Each score is 1..10.
+        At least one score must be given. Summaries are computed on read."""
+        scores = {"happiness": happiness, "engagement": engagement, "flirtiness": flirtiness}
+        for name, v in scores.items():
+            if v is not None:
+                try:
+                    iv = int(v)
+                except (TypeError, ValueError):
+                    raise ValueError(f"{name} must be an integer 1..10")
+                if not (1 <= iv <= 10):
+                    raise ValueError(f"{name} must be 1..10, got {iv}")
+                scores[name] = iv
+        if all(v is None for v in scores.values()):
+            raise ValueError("at least one of happiness/engagement/flirtiness is required")
+        with self._lock, self._conn() as c:
+            cur = c.execute(
+                "INSERT INTO mood_log(sub_id,session_id,happiness,engagement,flirtiness) "
+                "VALUES (?,?,?,?,?)",
+                (sub_id, session_id, scores["happiness"], scores["engagement"], scores["flirtiness"]),
+            )
+            mid = cur.lastrowid
+        return {"id": mid, "sub_id": sub_id, "session_id": session_id, **scores}
+
+    def _mood_summary(self, rows: List[Dict[str, Any]], **meta) -> Dict[str, Any]:
+        """Plain average of each score over the given rows. The last reading is
+        included so 'where he is now' survives alongside the average."""
+        def avg(col):
+            vals = [r[col] for r in rows if r.get(col) is not None]
+            return round(sum(vals) / len(vals), 2) if vals else None
+        latest = rows[-1] if rows else None
+        return {
+            "readings": len(rows),
+            "happiness": avg("happiness"),
+            "engagement": avg("engagement"),
+            "flirtiness": avg("flirtiness"),
+            "latest": ({k: latest[k] for k in ("happiness", "engagement", "flirtiness", "at")}
+                       if latest else None),
+            **meta,
+        }
+
+    def mood_average(self, sub_id: str, hours: int = 24) -> Dict[str, Any]:
+        """Plain average over the last `hours` (default 24h). Computed on read."""
+        with self._conn() as c:
+            rows = [dict(r) for r in c.execute(
+                "SELECT happiness, engagement, flirtiness, session_id, at FROM mood_log "
+                "WHERE sub_id=? AND at >= datetime('now', ?) ORDER BY at",
+                (sub_id, f"-{int(hours)} hours")).fetchall()]
+        return self._mood_summary(rows, sub_id=sub_id, window_hours=hours)
+
+    def session_mood(self, sub_id: str, session_id: str) -> Dict[str, Any]:
+        """Plain average over one session (all of it)."""
+        with self._conn() as c:
+            rows = [dict(r) for r in c.execute(
+                "SELECT happiness, engagement, flirtiness, at FROM mood_log "
+                "WHERE sub_id=? AND session_id=? ORDER BY at",
+                (sub_id, session_id)).fetchall()]
+        return self._mood_summary(rows, sub_id=sub_id, session_id=session_id)
+
+    def mood_history(self, sub_id: str, limit: int = 50) -> List[Dict[str, Any]]:
+        with self._conn() as c:
+            rows = c.execute("SELECT * FROM mood_log WHERE sub_id=? ORDER BY at DESC, id DESC LIMIT ?",
+                             (sub_id, limit)).fetchall()
+        return [dict(r) for r in rows]
+
     # ---- digest -----------------------------------------------------------
     def profile(self, sub_id: str) -> Dict[str, Any]:
         """Everything the agent needs before replying — a DIGEST, not a dump."""
@@ -397,6 +479,7 @@ class FanStore:
             "spending": {"lifetime_spend": spend, "tier": compute_tier(spend)},
             "facts": facts,
             "preferences": self.preferences(sub_id)["latest"],
+            "mood_24h": self.mood_average(sub_id, hours=24),
             "open_offers": offers_open,
             "open_promises": self.open_promises(sub_id),
             "recent_purchases": self.purchases(sub_id, limit=5),

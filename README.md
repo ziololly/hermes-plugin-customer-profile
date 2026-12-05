@@ -54,6 +54,27 @@ One tool, many actions — the model picks the action.
 | `add_promise` | Store a promise you made, optional `due_at`. | The moment you commit. |
 | `resolve_promise` | Close a promise. | When you deliver. |
 | `due_promises` | List open promises whose due time has passed. | The reminder job / before replying. |
+| `log_mood` | Record the **customer's** mood as three 1–10 scores (happiness, engagement, flirtiness). | Only when there's real emotional evidence — skip neutral/unclear messages. |
+| `mood_average` | Plain 24h average of each score + the latest reading. | To sense how the customer feels now. |
+| `session_mood` | Plain average over one session. | Session debrief. |
+
+### 1c. Mood (customer's, not the agent's)
+
+Mood is three small integers, refreshed on read — no PAD, no confidence fields:
+
+- **happiness** 1–10 — is he in a good mood?
+- **engagement** 1–10 — is he invested in the conversation?
+- **flirtiness** 1–10 — how hot is the tone?
+
+**Storage:** raw readings only, in the customer's own file.
+**Summaries:** computed on read, never stored (so they can't go stale).
+
+Rules baked into the tool description:
+
+- Log the **customer's** mood — never the agent's.
+- Skip neutral / ambiguous messages; don't invent a reading when evidence is thin.
+- **Never** treat engagement or spending as proof of happiness or affection.
+- Never use emotional vulnerability to pressure a purchase.
 
 ### Read / research
 
@@ -129,6 +150,7 @@ Each file has the same tables:
 | `purchase` | every payment — item, kind, amount, session_id |
 | `media_sent` | already-sent ledger (PK `sub_id+media_id`) |
 | `promise` | promises made — text, due_at, resolved |
+| `mood_log` | customer mood readings — happiness/engagement/flirtiness (1–10) + session_id + at |
 
 ### Per-customer vs cross-customer
 

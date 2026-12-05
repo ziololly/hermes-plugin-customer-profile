@@ -10,8 +10,8 @@
 # Fuzzy "who is this person" modelling (vibe, rapport) is Honcho's job —
 # deliberately NOT here. This plugin holds only the hard facts.
 name: customer_profile
-version: '0.1.0'
-description: Exact per-customer memory — purchases, declines, media dedupe, facts, preferences, promises, spending tier. Keyed by sub_id, labeled by customer name.
+version: '0.2.0'
+description: Exact per-customer memory — purchases, declines, media dedupe, facts, preferences, promises, mood (happiness/engagement/flirtiness), spending tier. One file per customer, keyed by sub_id, labeled by name.
 author: ziololly
 license: MIT
 homepage: https://github.com/ziololly/hermes-plugin-customer-profile
