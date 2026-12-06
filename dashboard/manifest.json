@@ -1,0 +1,8 @@
+{
+  "name": "customer_profile",
+  "label": "Customers",
+  "description": "Live per-customer memory: profiles, spend tier, mood, offers, purchases.",
+  "icon": "Person",
+  "version": "0.1.0",
+  "api": "plugin_api.py"
+}
