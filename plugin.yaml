@@ -13,7 +13,7 @@
 # Fuzzy "who is this person" modelling (vibe, rapport) is Honcho's job —
 # deliberately NOT here. This plugin holds only the hard facts.
 name: customer_profile
-version: '0.6.0'
+version: '0.7.0'
 description: Exact per-customer memory — purchases, declines, media dedupe, facts, preferences, automatic mood scoring, Telegram identity (display name + @username), cached spending tier + mood averages. One file per customer, keyed by sub_id, labeled by name.
 author: ziololly
 license: MIT
