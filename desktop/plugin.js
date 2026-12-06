@@ -1,22 +1,26 @@
 /**
- * customer_profile — desktop pane.
- * A clickable live view of every customer: pick one on the left, see their
- * profile, spend tier, mood, offers and purchases on the right.
+ * customer_profile — desktop sidebar page.
+ * A full page reached from a sidebar row (placed under Schedule Jobs), listing
+ * every customer; pick one to see their profile, spend tier, mood, offers,
+ * purchases and media sent.
  *
  * Talks to the Python backend beside it (dashboard/plugin_api.py) through
- * ctx.rest('/customers') and ctx.rest('/customer/<id>'), then exposes those
- * fetchers to the UI via a module-level ref.
+ * ctx.rest('/customers') and ctx.rest('/customer/<id>').
  *
  * Plain ESM, loaded uncompiled — UI is jsx() calls, not JSX syntax.
  */
 
-import { host, useValue, cn } from '@hermes/plugin-sdk'
+import {
+  host, useValue, cn,
+  ROUTES_AREA, SIDEBAR_NAV_AREA, SIDEBAR_NAV_PREFS_AREA
+} from '@hermes/plugin-sdk'
 import { jsx, jsxs } from 'react/jsx-runtime'
 import { useState, useEffect, useCallback } from 'react'
 
 const ID = 'customer_profile'
+const PATH = '/customers'
 
-// ctx is only available inside register(); stash the fetchers here for the UI.
+// ctx is only available inside register(); stash the fetchers for the UI.
 let api = null
 
 const TIER_TONE = {
@@ -31,7 +35,7 @@ function Row({ c, selected, onClick }) {
     type: 'button',
     onClick,
     className: cn(
-      'w-full text-left px-2 py-1.5 rounded-md flex flex-col gap-0.5 transition-colors',
+      'w-full text-left px-2.5 py-2 rounded-md flex flex-col gap-0.5 transition-colors',
       selected ? 'bg-(--chrome-action-hover)' : 'hover:bg-(--chrome-action-hover)'
     ),
     children: [
@@ -40,7 +44,7 @@ function Row({ c, selected, onClick }) {
         children: [
           jsx('span', {
             className: 'truncate text-(--ui-text-primary)',
-            children: c.display_name || c.telegram_username || c.sub_id
+            children: c.display_name || (c.telegram_username ? '@' + c.telegram_username : c.sub_id)
           }),
           jsx('span', {
             className: 'shrink-0 text-[0.6875rem] font-medium',
@@ -95,13 +99,13 @@ function entries(obj) {
 }
 
 function Detail({ p }) {
-  if (p.error) return jsx('div', { className: 'p-3 text-(--ui-text-quaternary)', children: p.error })
+  if (p.error) return jsx('div', { className: 'p-4 text-(--ui-text-quaternary)', children: p.error })
   const mood = p.mood_24h || {}
   const moodTxt = mood.readings
     ? `happy ${mood.happiness?.toFixed(1)} · engage ${mood.engagement?.toFixed(1)} · flirty ${mood.flirtiness?.toFixed(1)} (${mood.readings})`
     : 'no readings in 24h'
   return jsxs('div', {
-    className: 'flex flex-col gap-3 p-3 text-sm overflow-auto h-full',
+    className: 'flex flex-col gap-3 p-4 text-sm overflow-auto h-full',
     children: [
       jsxs('div', {
         className: 'flex items-center gap-2',
@@ -132,7 +136,7 @@ function Detail({ p }) {
   })
 }
 
-function Pane() {
+function Page() {
   useValue(host.state.profile) // re-render on profile switch
   const [customers, setCustomers] = useState([])
   const [loading, setLoading] = useState(true)
@@ -160,18 +164,18 @@ function Pane() {
     setDetail(await api.one(sub_id))
   }, [])
 
-  return jsxs('div', {
-    className: 'flex h-full min-h-0 text-sm',
+  return jsx('div', {
+    className: 'flex h-full min-h-0 w-full text-sm',
     children: [
       jsx('div', {
-        className: 'w-[190px] shrink-0 border-r overflow-auto',
+        className: 'w-[260px] shrink-0 border-r overflow-auto',
         style: { borderColor: 'var(--ui-stroke-secondary)' },
         children: loading
           ? jsx('div', { className: 'p-3 text-(--ui-text-quaternary)', children: 'loading…' })
           : customers.length === 0
             ? jsx('div', { className: 'p-3 text-(--ui-text-quaternary)', children: 'no customers yet' })
             : jsx('div', {
-                className: 'flex flex-col gap-0.5 p-1',
+                className: 'flex flex-col gap-0.5 p-1.5',
                 children: customers.map(c =>
                   jsx(Row, { c, selected: selected === c.sub_id, onClick: () => pick(c.sub_id) }, c.sub_id))
               })
@@ -180,7 +184,7 @@ function Pane() {
         className: 'flex-1 min-w-0',
         children: detail
           ? jsx(Detail, { p: detail })
-          : jsx('div', { className: 'p-3 text-(--ui-text-quaternary)', children: selected ? 'loading…' : 'select a customer' })
+          : jsx('div', { className: 'p-4 text-(--ui-text-quaternary)', children: selected ? 'loading…' : 'select a customer' })
       })
     ]
   })
@@ -194,12 +198,16 @@ export default {
       list: () => ctx.rest('/customers', { method: 'GET' }),
       one: (sub_id) => ctx.rest('/customer/' + encodeURIComponent(sub_id), { method: 'GET' })
     }
-    ctx.register({
-      id: 'pane',
-      area: 'panes',
-      title: 'customers',
-      data: { placement: 'right', width: '420px' },
-      render: () => jsx(Pane, {})
-    })
+
+    ctx.registerMany([
+      // full page in the workspace
+      { id: 'page', area: ROUTES_AREA, data: { path: PATH }, render: () => jsx(Page, {}) },
+      // sidebar row
+      { id: 'nav', area: SIDEBAR_NAV_AREA,
+        data: { path: PATH, label: 'Customers', codicon: 'person' } },
+      // place that row right AFTER the Schedule Jobs ('cron') row
+      { id: 'nav-order', area: SIDEBAR_NAV_PREFS_AREA,
+        data: { order: ['cron', ID + ':nav'] } }
+    ])
   }
 }
